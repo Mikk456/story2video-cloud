@@ -1,3 +1,4 @@
+
 services:
   - type: web
     name: story2video-orchestrator
@@ -7,6 +8,7 @@ services:
     dockerContext: .
     healthCheckPath: /api/v1/health
     envVars:
+      - fromGroup: story2video-secrets
       - key: S2V_ALLOW_UNAUTHENTICATED_DEV
         value: "false"
       - key: S2V_STORAGE_MODE
@@ -19,10 +21,5 @@ services:
         value: "10000"
       - key: S2V_MAX_UPLOAD_MB
         value: "250"
-      # Configure these secrets in your Render Dashboard (never commit real tokens):
-      - key: S2V_API_AUTH_TOKENS
-        sync: false
-      - key: S2V_WORKER_AUTH_TOKENS
-        sync: false
       - key: S2V_CORS_ORIGINS
         value: ""
