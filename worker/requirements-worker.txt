@@ -1,0 +1,9 @@
+# Ephemeral Free-Compute GPU Worker Dependencies (for Kaggle / Google Colab / GPU sessions)
+# Never install these on the user's Windows laptop or on the CPU orchestrator.
+httpx==0.28.1
+pydantic==2.10.4
+pydantic-settings==2.7.1
+psutil==6.1.1
+# Also install in the remote GPU session:
+# - llama-cpp-python (quantized Qwen2.5-1.5B-Instruct CPU/GPU runtime)
+# - Official Wan2.1 dependencies from https://github.com/Wan-Video/Wan2.1

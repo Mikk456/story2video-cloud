@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: story2video-orchestrator
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: S2V_ALLOW_UNAUTHENTICATED_DEV
+        value: "false"
+      - key: S2V_STORAGE_MODE
+        value: "ephemeral"
+      - key: S2V_JOBS_DIR
+        value: "/app/workspace_jobs"
+      - key: S2V_WORKER_HEARTBEAT_TTL_SEC
+        value: "90"
+      - key: S2V_MIN_WAN_VRAM_MB
+        value: "10000"
+      - key: S2V_MAX_UPLOAD_MB
+        value: "250"
+      # Configure these secrets in your Render Dashboard (never commit real tokens):
+      - key: S2V_API_AUTH_TOKENS
+        sync: false
+      - key: S2V_WORKER_AUTH_TOKENS
+        sync: false
+      - key: S2V_CORS_ORIGINS
+        value: ""
