@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any, Dict, List
@@ -53,11 +54,13 @@ class QwenStoryEngine:
                 "llama-cpp-python is not installed. Run: pip install llama-cpp-python==0.3.6"
             ) from exc
 
+        n_ctx = max(4096, int(self.cfg.qwen_ctx_size or 2048))
+        n_threads = max(int(self.cfg.cpu_threads or 2), min(4, os.cpu_count() or 2))
         return Llama(
             model_path=str(model_path),
-            n_ctx=self.cfg.qwen_ctx_size,
-            n_threads=self.cfg.cpu_threads,
-            n_gpu_layers=0,  # Strict CPU execution on i3 laptop
+            n_ctx=n_ctx,
+            n_threads=n_threads,
+            n_gpu_layers=0,  # Keep GPU VRAM completely free for Wan2.1 T2V-1.3B
             verbose=False,
         )
 
@@ -69,30 +72,148 @@ class QwenStoryEngine:
             gc.collect()
 
     @staticmethod
-    def _extract_json_object(raw_text: str) -> Dict[str, Any]:
+    def _sanitize_json_text(text: str) -> str:
+        # Remove markdown code fences anywhere around the JSON payload
+        fence_match = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
+        if fence_match:
+            text = fence_match.group(1)
+        start = text.find("{")
+        if start == -1:
+            return text.strip()
+        candidate = text[start:]
+        # Remove trailing commas before closing } or ]
+        candidate = re.sub(r",\s*([}\]])", r"\1", candidate)
+        # Escape raw control characters that sometimes appear inside JSON string literals
+        out: List[str] = []
+        in_str = False
+        escaped = False
+        for ch in candidate:
+            if escaped:
+                out.append(ch)
+                escaped = False
+                continue
+            if ch == "\\" and in_str:
+                out.append(ch)
+                escaped = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+                out.append(ch)
+                continue
+            if in_str and ch == "\n":
+                out.append("\\n")
+            elif in_str and ch == "\r":
+                out.append("\\r")
+            elif in_str and ch == "\t":
+                out.append("\\t")
+            else:
+                out.append(ch)
+        return "".join(out)
+
+    @classmethod
+    def _extract_json_object(cls, raw_text: str) -> Dict[str, Any]:
         cleaned = raw_text.strip()
-        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-        cleaned = re.sub(r"\s*```$", "", cleaned)
+        # Try direct raw_decode first so trailing commentary after } is safely ignored
+        decoder = json.JSONDecoder()
+        for attempt_text in (cleaned, cls._sanitize_json_text(cleaned)):
+            start = attempt_text.find("{")
+            if start == -1:
+                continue
+            try:
+                obj, _end = decoder.raw_decode(attempt_text[start:])
+                if isinstance(obj, dict):
+                    return obj
+            except json.JSONDecodeError:
+                pass
+            end = attempt_text.rfind("}")
+            if end > start:
+                snippet = re.sub(r",\s*([}\]])", r"\1", attempt_text[start : end + 1])
+                try:
+                    obj = json.loads(snippet)
+                    if isinstance(obj, dict):
+                        return obj
+                except json.JSONDecodeError:
+                    pass
+        # Final detailed error for debugging
         start = cleaned.find("{")
         end = cleaned.rfind("}")
         if start == -1 or end == -1 or end <= start:
             raise QwenInferenceError("Qwen response did not contain a valid JSON object.")
         try:
-            return json.loads(cleaned[start : end + 1])
+            obj = json.loads(cls._sanitize_json_text(cleaned[start : end + 1]))
+            if not isinstance(obj, dict):
+                raise QwenInferenceError("Qwen response JSON root was not an object.")
+            return obj
         except json.JSONDecodeError as exc:
             raise QwenInferenceError(f"Failed to parse Qwen JSON output: {exc}") from exc
 
-    def _chat_json(self, llm: Any, user_prompt: str, max_tokens: int = 1024) -> Dict[str, Any]:
-        response = llm.create_chat_completion(
-            messages=[
-                {"role": "system", "content": self.SYSTEM_PROMPT},
+    def _create_completion_raw(
+        self,
+        llm: Any,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float,
+        max_tokens: int,
+    ) -> str:
+        kwargs: Dict[str, Any] = {
+            "messages": [
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            temperature=0.2,
-            max_tokens=max_tokens,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "response_format": {"type": "json_object"},
+        }
+        try:
+            response = llm.create_chat_completion(**kwargs)
+        except TypeError:
+            kwargs.pop("response_format", None)
+            response = llm.create_chat_completion(**kwargs)
+        return str(response["choices"][0]["message"]["content"] or "")
+
+    def _chat_json(self, llm: Any, user_prompt: str, max_tokens: int = 2048) -> Dict[str, Any]:
+        last_error: Exception | None = None
+        last_raw = ""
+        strict_system = (
+            self.SYSTEM_PROMPT
+            + " Output strictly ONE compact, syntactically valid JSON object. "
+            "Use double quotes for all keys and strings, escape internal quotes, and never use trailing commas."
         )
-        content = response["choices"][0]["message"]["content"]
-        return self._extract_json_object(content)
+        attempts = [
+            (0.1, user_prompt, max_tokens),
+            (
+                0.0,
+                user_prompt
+                + "\nIMPORTANT: Keep every string concise (1 short sentence max) and return strictly valid JSON only.",
+                max_tokens,
+            ),
+        ]
+        for idx, (temp, prompt_text, tok_limit) in enumerate(attempts, start=1):
+            try:
+                content = self._create_completion_raw(llm, strict_system, prompt_text, temp, tok_limit)
+                last_raw = content
+                return self._extract_json_object(content)
+            except Exception as exc:
+                last_error = exc
+                print(f"[Qwen] JSON parse attempt {idx} failed: {exc}", flush=True)
+
+        # Attempt 3: ask Qwen to repair the previous malformed JSON directly
+        if last_raw.strip():
+            repair_prompt = (
+                "Fix the JSON syntax errors in the text below (missing commas, quotes, or brackets) "
+                "and return ONLY the single repaired valid JSON object:\n"
+                f"{last_raw[:5000]}"
+            )
+            try:
+                repaired = self._create_completion_raw(llm, strict_system, repair_prompt, 0.0, max_tokens)
+                return self._extract_json_object(repaired)
+            except Exception as exc:
+                last_error = exc
+                print(f"[Qwen] JSON repair attempt 3 failed: {exc}", flush=True)
+
+        if isinstance(last_error, QwenInferenceError):
+            raise last_error
+        raise QwenInferenceError(f"Failed to parse Qwen JSON output: {last_error}")
 
     def analyze_full_story(
         self,
@@ -119,9 +240,15 @@ class QwenStoryEngine:
                 data = self._analyze_single_chunk(llm, chunk, raw_characters, raw_locations)
                 if summary := data.get("chunk_summary"):
                     chunk_summaries.append(str(summary))
-                raw_characters.extend(data.get("characters", []))
-                raw_locations.extend(data.get("locations", []))
-                raw_scenes.extend(data.get("scenes", []))
+                chars_part = data.get("characters", [])
+                locs_part = data.get("locations", [])
+                scenes_part = data.get("scenes", [])
+                if isinstance(chars_part, list):
+                    raw_characters.extend(c for c in chars_part if isinstance(c, dict))
+                if isinstance(locs_part, list):
+                    raw_locations.extend(l for l in locs_part if isinstance(l, dict))
+                if isinstance(scenes_part, list):
+                    raw_scenes.extend(s for s in scenes_part if isinstance(s, dict))
 
             # Final continuity pass over merged profiles & scenes
             continuity_note = self._run_continuity_pass(
@@ -187,8 +314,9 @@ Return a JSON object with keys:
     "wan_video_prompt", "negative_prompt"
   }}
 Ensure every "wan_video_prompt" describes realistic cinematic 2D animation with motion (not 3D, not static).
+Keep every field value concise (1 short sentence). Do not include unescaped double quotes inside string values.
 """
-        return self._chat_json(llm, prompt, max_tokens=1200)
+        return self._chat_json(llm, prompt, max_tokens=2048)
 
     def _run_continuity_pass(
         self,
@@ -214,6 +342,8 @@ Return JSON: {{ "continuity_report": string }} summarizing timeline order and ap
     def _dedupe_characters(raw: List[Dict[str, Any]]) -> List[CharacterProfileDto]:
         merged: Dict[str, CharacterProfileDto] = {}
         for item in raw:
+            if not isinstance(item, dict):
+                continue
             name = str(item.get("name", "")).strip()
             if not name:
                 continue
@@ -238,6 +368,8 @@ Return JSON: {{ "continuity_report": string }} summarizing timeline order and ap
     def _dedupe_locations(raw: List[Dict[str, Any]]) -> List[LocationProfileDto]:
         merged: Dict[str, LocationProfileDto] = {}
         for item in raw:
+            if not isinstance(item, dict):
+                continue
             name = str(item.get("name", "")).strip()
             if not name:
                 continue
