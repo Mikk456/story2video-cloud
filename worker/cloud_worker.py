@@ -3,12 +3,14 @@ from __future__ import annotations
 import gc
 import importlib.util
 import os
+import queue
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -185,6 +187,79 @@ def detect_gpu_vram() -> tuple[Optional[str], int]:
     return None, 0
 
 
+def detect_gpu_count(min_vram_mb: int = 10000) -> int:
+    """Count real CUDA GPUs that meet the minimum VRAM requirement for Wan2.1 T2V-1.3B."""
+    try:
+        import torch  # type: ignore
+
+        if torch.cuda.is_available():
+            count = int(torch.cuda.device_count())
+            eligible = 0
+            for idx in range(count):
+                props = torch.cuda.get_device_properties(idx)
+                vram_mb = int(props.total_memory // (1024 * 1024))
+                if vram_mb >= min_vram_mb:
+                    eligible += 1
+            return eligible
+    except Exception:
+        pass
+
+    nvidia_smi = shutil.which("nvidia-smi")
+    if nvidia_smi:
+        try:
+            proc = subprocess.run(
+                [nvidia_smi, "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                eligible = 0
+                for line in proc.stdout.strip().splitlines():
+                    if line.strip() and int(float(line.strip())) >= min_vram_mb:
+                        eligible += 1
+                return eligible
+        except Exception:
+            pass
+    return 0
+
+
+def _snap_wan_frame_num(raw_frames: int) -> int:
+    """Snap frame_num to the nearest valid Wan2.1 4n+1 value within [17, 81]."""
+    clamped = max(17, min(81, raw_frames))
+    return ((clamped - 1) // 4) * 4 + 1
+
+
+def _resolve_wan_render_config() -> tuple[int, int, str, bool]:
+    """
+    Read Wan2.1 T2V-1.3B speed & memory knobs from environment variables:
+      - S2V_WAN_SAMPLE_STEPS (default 25; ~2x faster than Wan2.1 default 50)
+      - S2V_WAN_FRAME_NUM (default 49; valid 4n+1 clip length ~3s at 16fps)
+      - S2V_WAN_OFFLOAD_MODEL (default True; safe for 15 GB T4 VRAM)
+      - S2V_WAN_T5_CPU (default true; keeps T5 encoder off GPU VRAM)
+    """
+    try:
+        raw_steps = int(os.environ.get("S2V_WAN_SAMPLE_STEPS", "25").strip())
+    except ValueError:
+        raw_steps = 25
+    sample_steps = max(10, min(60, raw_steps))
+
+    try:
+        raw_frames = int(os.environ.get("S2V_WAN_FRAME_NUM", "49").strip())
+    except ValueError:
+        raw_frames = 49
+    frame_num = _snap_wan_frame_num(raw_frames)
+
+    offload_env = os.environ.get("S2V_WAN_OFFLOAD_MODEL", "true").strip().lower()
+    offload_model = "False" if offload_env in ("false", "0", "no", "off") else "True"
+
+    t5_cpu_env = os.environ.get("S2V_WAN_T5_CPU", "true").strip().lower()
+    t5_cpu = t5_cpu_env not in ("false", "0", "no", "off")
+
+    return sample_steps, frame_num, offload_model, t5_cpu
+
+
 def detect_disk_space_mb(target_path: Optional[Path] = None) -> tuple[int, int]:
     probe_dir = (target_path or default_worker_work_dir()).resolve()
     probe_dir.mkdir(parents=True, exist_ok=True)
@@ -348,6 +423,7 @@ class CloudGpuWorker:
         )
         self._active_process_lock = threading.Lock()
         self._active_process: Optional[subprocess.Popen[str]] = None
+        self._active_processes: set[subprocess.Popen[str]] = set()
 
     def _compute_heartbeat_interval(self, requested_sec: int) -> int:
         # Target 25-30 seconds while respecting server TTL so lease never expires.
@@ -491,8 +567,13 @@ class CloudGpuWorker:
 
     def _terminate_active_process(self) -> None:
         with self._active_process_lock:
-            proc = self._active_process
-            if proc is not None and proc.poll() is None:
+            targets = list(self._active_processes)
+            if self._active_process is not None and self._active_process not in targets:
+                targets.append(self._active_process)
+            self._active_processes.clear()
+            self._active_process = None
+        for proc in targets:
+            if proc.poll() is None:
                 try:
                     proc.terminate()
                     proc.wait(timeout=5)
@@ -501,7 +582,6 @@ class CloudGpuWorker:
                         proc.kill()
                     except Exception:
                         pass
-            self._active_process = None
 
     def _push_checkpoint(self, job_id: str, req: WorkerCheckpointRequest) -> Dict[str, Any]:
         body = req.model_dump(mode="json")
@@ -569,16 +649,17 @@ class CloudGpuWorker:
         seed: Optional[int] = None,
         check_interrupted: Optional[Callable[[], None]] = None,
         interrupt_poll_sec: float = 20.0,
+        gpu_index: Optional[int] = None,
     ) -> None:
         """
         Invoke official Wan2.1 T2V-1.3B CLI (`Wan-Video/Wan2.1/generate.py`) with
-        low-VRAM offload flags suitable for free 15-16 GB Kaggle T4 GPUs.
-        Drains stdout/stderr without deadlocking and terminates immediately if the
-        orchestrator reports PAUSED or CANCELLED.
+        speed-tuned, low-VRAM flags suitable for free 15-16 GB Kaggle T4 / T4 x2 GPUs.
+        Streams live progress lines without deadlocking and terminates immediately if
+        the orchestrator reports PAUSED or CANCELLED.
         """
         repo_dir = Path(self.cfg.wan_repo_dir).expanduser().resolve()
         ckpt_dir = Path(self.cfg.wan_ckpt_dir).expanduser().resolve()
-        frame_num = 81  # Wan2.1 standard 81-frame clip (~5s at 16fps) before FFmpeg time-fit
+        sample_steps, frame_num, offload_model, t5_cpu = _resolve_wan_render_config()
         part_clip = output_clip.with_suffix(".part.mp4")
         part_clip.unlink(missing_ok=True)
 
@@ -592,8 +673,9 @@ class CloudGpuWorker:
             "--ckpt_dir",
             str(ckpt_dir),
             "--offload_model",
-            "True",
-            "--t5_cpu",
+            offload_model,
+            "--sample_steps",
+            str(sample_steps),
             "--sample_shift",
             "8",
             "--sample_guide_scale",
@@ -605,27 +687,61 @@ class CloudGpuWorker:
             "--save_file",
             str(part_clip),
         ]
+        if t5_cpu:
+            cmd.append("--t5_cpu")
         if seed is not None:
             cmd.extend(["--base_seed", str(seed)])
+
+        proc_env = os.environ.copy()
+        proc_env["PYTHONUNBUFFERED"] = "1"
+        gpu_label = f"GPU{gpu_index}" if gpu_index is not None else "GPU0"
+        if gpu_index is not None:
+            proc_env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
+
+        print(
+            f"[Wan2.1 {gpu_label}] Start {scene.scene_id} | steps={sample_steps} frames={frame_num} "
+            f"offload={offload_model} t5_cpu={t5_cpu}",
+            flush=True,
+        )
+        scene_started_at = time.monotonic()
 
         proc = subprocess.Popen(
             cmd,
             cwd=str(repo_dir),
+            env=proc_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
         stderr_tail: List[str] = []
+        last_log_at = [0.0]
+
+        def _should_print(line_clean: str) -> bool:
+            if not line_clean:
+                return False
+            keywords = ("generating", "saving", "creating", "loading", "error", "traceback", "out of memory", "oom", "killed")
+            low = line_clean.lower()
+            if any(k in low for k in keywords):
+                return True
+            if ("%" in line_clean or "it/s" in low or "s/it" in low) and (time.monotonic() - last_log_at[0]) >= 4.0:
+                last_log_at[0] = time.monotonic()
+                return True
+            return False
 
         def _drain_stream(stream: Any, collect_tail: bool) -> None:
             if stream is None:
                 return
             try:
-                for line in iter(stream.readline, ""):
+                for raw_line in iter(stream.readline, ""):
                     if collect_tail:
-                        stderr_tail.append(line)
+                        stderr_tail.append(raw_line)
                         if len(stderr_tail) > 40:
                             del stderr_tail[0]
+                    # Handle tqdm carriage-return updates cleanly
+                    for piece in raw_line.replace("\r", "\n").splitlines():
+                        cleaned = piece.strip()
+                        if _should_print(cleaned):
+                            print(f"[Wan2.1 {gpu_label} {scene.scene_id}] {cleaned}", flush=True)
             finally:
                 try:
                     stream.close()
@@ -638,6 +754,7 @@ class CloudGpuWorker:
         stderr_thread.start()
 
         with self._active_process_lock:
+            self._active_processes.add(proc)
             self._active_process = proc
 
         last_poll_at = time.monotonic()
@@ -649,15 +766,23 @@ class CloudGpuWorker:
                     try:
                         check_interrupted()
                     except JobInterruptedByOrchestrator:
-                        self._terminate_active_process()
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=5)
+                        except Exception:
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
                         part_clip.unlink(missing_ok=True)
                         raise
         finally:
             stdout_thread.join(timeout=2.0)
             stderr_thread.join(timeout=2.0)
             with self._active_process_lock:
+                self._active_processes.discard(proc)
                 if self._active_process is proc:
-                    self._active_process = None
+                    self._active_process = next(iter(self._active_processes), None)
 
         if proc.returncode != 0 or not part_clip.is_file() or part_clip.stat().st_size == 0:
             part_clip.unlink(missing_ok=True)
@@ -668,6 +793,8 @@ class CloudGpuWorker:
         if not self._is_valid_video_clip(output_clip):
             output_clip.unlink(missing_ok=True)
             raise RuntimeError(f"Wan2.1 produced invalid video output for {scene.scene_id}.")
+        elapsed_sec = time.monotonic() - scene_started_at
+        print(f"[Wan2.1 {gpu_label}] Finished {scene.scene_id} in {elapsed_sec:.1f}s", flush=True)
 
     def _assemble_final_mp4(
         self,
@@ -1058,62 +1185,177 @@ class CloudGpuWorker:
                     for i in range(total_scenes)
                 ]
             else:
-                for idx, scene in enumerate(prepared_scenes):
-                    clip_path = job_dir / f"scene_{idx:03d}.mp4"
-                    scene_pct = int((idx / total_scenes) * 100)
-                    overall_pct = 72 + int((idx / total_scenes) * 20)
+                pending_indices = [
+                    idx
+                    for idx in range(total_scenes)
+                    if not self._is_valid_video_clip(job_dir / f"scene_{idx:03d}.mp4")
+                ]
+                detected_gpus = detect_gpu_count(self.cfg.min_wan_vram_mb)
+                try:
+                    configured_max_gpus = int(os.environ.get("S2V_MAX_PARALLEL_GPUS", str(max(1, detected_gpus))).strip())
+                except ValueError:
+                    configured_max_gpus = max(1, detected_gpus)
+                parallel_workers = max(1, min(detected_gpus, configured_max_gpus, len(pending_indices), 2))
 
-                    set_stage(
-                        10,
-                        StageExecutionStatus.IN_PROGRESS,
-                        scene_pct,
-                        f"Rendering scene {idx + 1}/{total_scenes} via Wan2.1 T2V-1.3B…",
-                    )
-                    ack = self._push_checkpoint(
-                        job_id,
-                        WorkerCheckpointRequest(
-                            worker_id=self.worker_id,
-                            status=JobLifecycleStatus.RUNNING,
-                            current_stage_index=10,
-                            progress_percent=overall_pct,
-                            status_message=f"Stage 10/12: Rendering scene {idx + 1}/{total_scenes} ({scene.scene_title}) with Wan2.1 T2V-1.3B…",
-                            audio_duration_ms=duration_ms,
-                            last_completed_stage=PipelineStageKey.WAN_PROMPT_PREPARATION,
-                            stages=stages,
-                        ),
-                    )
-                    self._ensure_not_interrupted(ack)
+                if parallel_workers <= 1:
+                    for idx, scene in enumerate(prepared_scenes):
+                        clip_path = job_dir / f"scene_{idx:03d}.mp4"
+                        scene_pct = int((idx / total_scenes) * 100)
+                        overall_pct = 72 + int((idx / total_scenes) * 20)
 
-                    if not self._is_valid_video_clip(clip_path):
-                        def _check_scene_interrupted(
-                            _idx: int = idx,
-                            _overall_pct: int = overall_pct,
-                            _title: str = scene.scene_title,
-                        ) -> None:
-                            ack_poll = self._push_checkpoint(
+                        set_stage(
+                            10,
+                            StageExecutionStatus.IN_PROGRESS,
+                            scene_pct,
+                            f"Rendering scene {idx + 1}/{total_scenes} via Wan2.1 T2V-1.3B…",
+                        )
+                        ack = self._push_checkpoint(
+                            job_id,
+                            WorkerCheckpointRequest(
+                                worker_id=self.worker_id,
+                                status=JobLifecycleStatus.RUNNING,
+                                current_stage_index=10,
+                                progress_percent=overall_pct,
+                                status_message=f"Stage 10/12: Rendering scene {idx + 1}/{total_scenes} ({scene.scene_title}) with Wan2.1 T2V-1.3B…",
+                                audio_duration_ms=duration_ms,
+                                last_completed_stage=PipelineStageKey.WAN_PROMPT_PREPARATION,
+                                stages=stages,
+                            ),
+                        )
+                        self._ensure_not_interrupted(ack)
+
+                        if not self._is_valid_video_clip(clip_path):
+                            def _check_scene_interrupted(
+                                _idx: int = idx,
+                                _overall_pct: int = overall_pct,
+                                _title: str = scene.scene_title,
+                            ) -> None:
+                                ack_poll = self._push_checkpoint(
+                                    job_id,
+                                    WorkerCheckpointRequest(
+                                        worker_id=self.worker_id,
+                                        status=JobLifecycleStatus.RUNNING,
+                                        current_stage_index=10,
+                                        progress_percent=_overall_pct,
+                                        status_message=f"Stage 10/12: Rendering scene {_idx + 1}/{total_scenes} ({_title}) with Wan2.1 T2V-1.3B…",
+                                        audio_duration_ms=duration_ms,
+                                        last_completed_stage=PipelineStageKey.WAN_PROMPT_PREPARATION,
+                                        stages=stages,
+                                    ),
+                                )
+                                self._ensure_not_interrupted(ack_poll)
+
+                            self._render_scene_with_wan21(
+                                scene,
+                                clip_path,
+                                seed=42 + idx,
+                                check_interrupted=_check_scene_interrupted,
+                            )
+                            _release_memory()
+
+                        rendered.append((clip_path, scene.estimated_duration_ms))
+                else:
+                    print(
+                        f"[cloud_worker] Dual-GPU parallel mode enabled: {parallel_workers} GPUs rendering "
+                        f"{len(pending_indices)} pending scenes (out of {total_scenes}).",
+                        flush=True,
+                    )
+                    gpu_pool: queue.Queue[int] = queue.Queue()
+                    for g in range(parallel_workers):
+                        gpu_pool.put(g)
+
+                    ckpt_lock = threading.Lock()
+                    done_count = total_scenes - len(pending_indices)
+                    interrupted_reason: List[str] = []
+                    abort_event = threading.Event()
+
+                    def _push_parallel_progress(msg: str) -> None:
+                        with ckpt_lock:
+                            scene_pct_p = int((done_count / total_scenes) * 100)
+                            overall_pct_p = 72 + int((done_count / total_scenes) * 20)
+                            set_stage(10, StageExecutionStatus.IN_PROGRESS, scene_pct_p, msg)
+                            ack_p = self._push_checkpoint(
                                 job_id,
                                 WorkerCheckpointRequest(
                                     worker_id=self.worker_id,
                                     status=JobLifecycleStatus.RUNNING,
                                     current_stage_index=10,
-                                    progress_percent=_overall_pct,
-                                    status_message=f"Stage 10/12: Rendering scene {_idx + 1}/{total_scenes} ({_title}) with Wan2.1 T2V-1.3B…",
+                                    progress_percent=overall_pct_p,
+                                    status_message=msg,
                                     audio_duration_ms=duration_ms,
                                     last_completed_stage=PipelineStageKey.WAN_PROMPT_PREPARATION,
                                     stages=stages,
                                 ),
                             )
-                            self._ensure_not_interrupted(ack_poll)
+                            self._ensure_not_interrupted(ack_p)
 
-                        self._render_scene_with_wan21(
-                            scene,
-                            clip_path,
-                            seed=42 + idx,
-                            check_interrupted=_check_scene_interrupted,
-                        )
-                        _release_memory()
+                    _push_parallel_progress(
+                        f"Stage 10/12: Rendering {len(pending_indices)}/{total_scenes} scenes on {parallel_workers} GPUs with Wan2.1 T2V-1.3B…"
+                    )
 
-                    rendered.append((clip_path, scene.estimated_duration_ms))
+                    def _render_one_parallel(scene_idx: int) -> None:
+                        nonlocal done_count
+                        if abort_event.is_set():
+                            return
+                        gpu_idx = gpu_pool.get()
+                        scene = prepared_scenes[scene_idx]
+                        clip_path = job_dir / f"scene_{scene_idx:03d}.mp4"
+                        try:
+                            if abort_event.is_set():
+                                return
+
+                            def _poll_parallel() -> None:
+                                if abort_event.is_set():
+                                    raise JobInterruptedByOrchestrator(interrupted_reason[0] if interrupted_reason else "ABORTED")
+                                _push_parallel_progress(
+                                    f"Stage 10/12: Rendered {done_count}/{total_scenes} scenes (active: {parallel_workers} GPUs, Wan2.1 T2V-1.3B)…"
+                                )
+
+                            self._render_scene_with_wan21(
+                                scene,
+                                clip_path,
+                                seed=42 + scene_idx,
+                                check_interrupted=_poll_parallel,
+                                gpu_index=gpu_idx,
+                            )
+                            with ckpt_lock:
+                                done_count += 1
+                            _push_parallel_progress(
+                                f"Stage 10/12: Completed {done_count}/{total_scenes} scenes via Wan2.1 T2V-1.3B ({parallel_workers} GPUs)…"
+                            )
+                        except JobInterruptedByOrchestrator as intr:
+                            with ckpt_lock:
+                                if not interrupted_reason:
+                                    interrupted_reason.append(intr.reason)
+                            abort_event.set()
+                            self._terminate_active_process()
+                            raise
+                        except Exception:
+                            abort_event.set()
+                            self._terminate_active_process()
+                            raise
+                        finally:
+                            gpu_pool.put(gpu_idx)
+
+                    first_error: Optional[BaseException] = None
+                    with ThreadPoolExecutor(max_workers=parallel_workers) as pool:
+                        futures = [pool.submit(_render_one_parallel, i) for i in pending_indices]
+                        for fut in as_completed(futures):
+                            try:
+                                fut.result()
+                            except BaseException as exc:
+                                if first_error is None:
+                                    first_error = exc
+                    _release_memory()
+                    if interrupted_reason:
+                        raise JobInterruptedByOrchestrator(interrupted_reason[0])
+                    if first_error is not None:
+                        raise first_error
+
+                    rendered = [
+                        (job_dir / f"scene_{i:03d}.mp4", prepared_scenes[i].estimated_duration_ms)
+                        for i in range(total_scenes)
+                    ]
 
                 set_stage(10, StageExecutionStatus.COMPLETED, 100, f"Rendered {len(rendered)} scenes via Wan2.1 T2V-1.3B.")
                 ack = self._push_checkpoint(
