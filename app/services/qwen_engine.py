@@ -15,6 +15,7 @@ from app.models.schemas import (
     StoryAnalysisDto,
     TranscriptionSegmentDto,
 )
+from app.services.audio_sync import build_grounded_wan_prompt
 from app.services.script_chunker import ScriptChunk, chunk_script_with_overlap, normalize_script
 
 
@@ -219,6 +220,7 @@ class QwenStoryEngine:
         self,
         raw_script: str,
         transcription_segments: List[TranscriptionSegmentDto],
+        target_duration_ms: int | None = None,
     ) -> Dict[str, Any]:
         """
         Analyze the ENTIRE script using overlapping chunks + continuity pass.
@@ -229,6 +231,13 @@ class QwenStoryEngine:
         if not chunks:
             raise QwenInferenceError("Story script is empty.")
 
+        seg_end_ms = transcription_segments[-1].end_ms if transcription_segments else 0
+        total_duration_ms = max(int(target_duration_ms or 0), int(seg_end_ms or 0))
+        if total_duration_ms > 0:
+            total_target_scenes = max(2, min(12, int(round((total_duration_ms / 1000.0) / 4.5))))
+        else:
+            total_target_scenes = 2
+
         llm = self._load_llm()
         try:
             chunk_summaries: List[str] = []
@@ -236,8 +245,24 @@ class QwenStoryEngine:
             raw_locations: List[Dict[str, Any]] = []
             raw_scenes: List[Dict[str, Any]] = []
 
+            per_chunk_target = max(1, (total_target_scenes + len(chunks) - 1) // len(chunks))
+            if len(chunks) == 1:
+                per_chunk_target = total_target_scenes
+
+            transcript_preview = " ".join(
+                s.text.strip() for s in transcription_segments if s.text and s.text.strip()
+            )[:1200]
+
             for chunk in chunks:
-                data = self._analyze_single_chunk(llm, chunk, raw_characters, raw_locations)
+                data = self._analyze_single_chunk(
+                    llm,
+                    chunk,
+                    raw_characters,
+                    raw_locations,
+                    target_scenes=per_chunk_target,
+                    total_duration_sec=(total_duration_ms / 1000.0) if total_duration_ms > 0 else None,
+                    transcript_preview=transcript_preview if chunk.chunk_index == 0 else "",
+                )
                 if summary := data.get("chunk_summary"):
                     chunk_summaries.append(str(summary))
                 chars_part = data.get("characters", [])
@@ -261,7 +286,22 @@ class QwenStoryEngine:
 
             characters = self._dedupe_characters(raw_characters)
             locations = self._dedupe_locations(raw_locations)
-            scenes = self._normalize_scenes(raw_scenes, characters, locations, transcription_segments)
+            if not raw_scenes:
+                raw_scenes = [
+                    {
+                        "scene_title": "Story Scene",
+                        "original_script_excerpt": normalized[:400],
+                        "narration_text": transcript_preview[:400] or normalized[:400],
+                        "wan_video_prompt": f"Realistic cinematic 2D hand-drawn animation showing: {normalized[:260]}",
+                    }
+                ]
+            scenes = self._normalize_scenes(
+                raw_scenes,
+                characters,
+                locations,
+                transcription_segments,
+                script_text=normalized,
+            )
 
             analysis = StoryAnalysisDto(
                 normalized_script=normalized,
@@ -287,18 +327,36 @@ class QwenStoryEngine:
         chunk: ScriptChunk,
         known_characters: List[Dict[str, Any]],
         known_locations: List[Dict[str, Any]],
+        target_scenes: int = 2,
+        total_duration_sec: float | None = None,
+        transcript_preview: str = "",
     ) -> Dict[str, Any]:
         known_char_names = [c.get("name", "") for c in known_characters if c.get("name")]
         known_loc_names = [l.get("name", "") for l in known_locations if l.get("name")]
+        duration_hint = (
+            f"Total narration audio duration is about {total_duration_sec:.1f} seconds."
+            if total_duration_sec is not None and total_duration_sec > 0
+            else "Break the narration into clear visual shots (~4-5 seconds per shot)."
+        )
+        transcript_block = (
+            f"\nSpoken narration transcript from audio (match visuals tightly to these exact moments):\n{transcript_preview}\n"
+            if transcript_preview
+            else ""
+        )
 
         prompt = f"""
 Analyze script chunk {chunk.chunk_index + 1} of {chunk.total_chunks}.
+{duration_hint}
+You MUST split this chunk into AT LEAST {target_scenes} distinct, sequential visual shots in "scenes" (~4-5 seconds each).
+NEVER return only 1 scene when the script has multiple moments or exceeds 6 seconds.
+Vary "camera_framing", "camera_movement", and "character_actions_and_movements" across consecutive shots (e.g., wide establishing -> medium tracking -> close-up expressive reaction) while keeping character outfits and lighting consistent.
+
 Previous overlap context (for continuity only, do not duplicate scenes from overlap):
 {chunk.overlap_prefix}
 
 Known characters so far: {known_char_names}
 Known locations so far: {known_loc_names}
-
+{transcript_block}
 Current script chunk:
 {chunk.text}
 
@@ -313,7 +371,11 @@ Return a JSON object with keys:
     "lighting_and_atmosphere", "background_details", "continuity_notes",
     "wan_video_prompt", "negative_prompt"
   }}
-Ensure every "wan_video_prompt" describes realistic cinematic 2D animation with motion (not 3D, not static).
+CRITICAL VISUAL PROMPT RULE:
+- Write EVERY "wan_video_prompt" in vivid, literal ENGLISH (even if the script or narration is in Hindi/Hinglish!).
+- Explicitly describe the exact character appearance/clothing, setting/props, weather/lighting, visible action, and camera movement from THIS EXACT scene's script excerpt.
+- NEVER write generic filler like "scene matching the narration" or "2D animated story scene".
+- Good example: "Realistic cinematic 2D hand-drawn animation, young boy wearing a wet dark blue jacket running down a rain-soaked city street at night under glowing amber streetlights, puddles splashing beneath his boots, determined expression, medium tracking camera pan."
 Keep every field value concise (1 short sentence). Do not include unescaped double quotes inside string values.
 """
         return self._chat_json(llm, prompt, max_tokens=2048)
@@ -395,6 +457,7 @@ Return JSON: {{ "continuity_report": string }} summarizing timeline order and ap
         characters: List[CharacterProfileDto],
         locations: List[LocationProfileDto],
         segments: List[TranscriptionSegmentDto],
+        script_text: str = "",
     ) -> List[SceneBreakdownDto]:
         char_lookup = {c.name.lower(): f"{c.character_id}: {c.name} ({c.clothing})" for c in characters}
         loc_lookup = {l.name.lower(): f"{l.location_id}: {l.location_description}" for l in locations}
@@ -410,42 +473,39 @@ Return JSON: {{ "continuity_report": string }} summarizing timeline order and ap
             loc_env = loc_lookup.get(loc_name.lower(), str(item.get("location_and_environment", loc_name)))
             start_ms = (total_ms * idx) // count if total_ms > 0 else 0
             end_ms = (total_ms * (idx + 1)) // count if total_ms > 0 else 0
-            scenes.append(
-                SceneBreakdownDto(
-                    scene_id=f"scene_{num:03d}",
-                    scene_number=num,
-                    scene_title=str(item.get("scene_title", f"Scene {num}")),
-                    original_script_excerpt=str(item.get("original_script_excerpt", "")),
-                    narration_text=str(item.get("narration_text", item.get("original_script_excerpt", ""))),
-                    start_time_ms=start_ms,
-                    end_time_ms=end_ms,
-                    estimated_duration_ms=max(0, end_ms - start_ms),
-                    characters_present=chars_present,
-                    character_appearance_references=refs,
-                    location_and_environment=loc_env,
-                    time_of_day=str(item.get("time_of_day", "Consistent with narration")),
-                    character_actions_and_movements=str(item.get("character_actions_and_movements", "Natural animated motion")),
-                    facial_expressions=str(item.get("facial_expressions", "Expressive 2D facial acting")),
-                    body_language=str(item.get("body_language", "Dynamic posture matching emotion")),
-                    emotional_tone=str(item.get("emotional_tone", "Dramatic")),
-                    camera_framing=str(item.get("camera_framing", "Medium cinematic shot")),
-                    camera_movement=str(item.get("camera_movement", "Slow subtle push-in")),
-                    lighting_and_atmosphere=str(item.get("lighting_and_atmosphere", "Cinematic atmospheric lighting")),
-                    background_details=str(item.get("background_details", "Detailed painted 2D background")),
-                    continuity_notes=str(item.get("continuity_notes", "Preserve character wardrobe and lighting.")),
-                    wan_video_prompt=str(
-                        item.get(
-                            "wan_video_prompt",
-                            "Realistic cinematic 2D anime-inspired hand-drawn animation, fluid character motion, expressive faces, painted background, subtle camera movement",
-                        )
-                    ),
-                    negative_prompt=str(
-                        item.get(
-                            "negative_prompt",
-                            "3D CGI render, plastic skin, static slideshow, frozen pose, blurry anatomy, text overlay, watermark",
-                        )
-                    ),
-                    processing_status="PROMPT_PREPARED",
-                )
+            excerpt = str(item.get("original_script_excerpt", "")).strip() or script_text[:280].strip()
+            narration = str(item.get("narration_text", "")).strip() or excerpt
+            scene = SceneBreakdownDto(
+                scene_id=f"scene_{num:03d}",
+                scene_number=num,
+                scene_title=str(item.get("scene_title", f"Scene {num}")),
+                original_script_excerpt=excerpt,
+                narration_text=narration,
+                start_time_ms=start_ms,
+                end_time_ms=end_ms,
+                estimated_duration_ms=max(0, end_ms - start_ms),
+                characters_present=chars_present,
+                character_appearance_references=refs,
+                location_and_environment=loc_env,
+                time_of_day=str(item.get("time_of_day", "Consistent with narration")),
+                character_actions_and_movements=str(item.get("character_actions_and_movements", "Natural animated motion")),
+                facial_expressions=str(item.get("facial_expressions", "Expressive 2D facial acting")),
+                body_language=str(item.get("body_language", "Dynamic posture matching emotion")),
+                emotional_tone=str(item.get("emotional_tone", "Dramatic")),
+                camera_framing=str(item.get("camera_framing", "Medium cinematic shot")),
+                camera_movement=str(item.get("camera_movement", "Slow subtle push-in")),
+                lighting_and_atmosphere=str(item.get("lighting_and_atmosphere", "Cinematic atmospheric lighting")),
+                background_details=str(item.get("background_details", "Detailed painted 2D background")),
+                continuity_notes=str(item.get("continuity_notes", "Preserve character wardrobe and lighting.")),
+                wan_video_prompt=str(item.get("wan_video_prompt", "")).strip(),
+                negative_prompt=str(
+                    item.get(
+                        "negative_prompt",
+                        "3D CGI render, plastic skin, static slideshow, frozen pose, blurry anatomy, text overlay, watermark",
+                    )
+                ),
+                processing_status="PROMPT_PREPARED",
             )
+            grounded_prompt = build_grounded_wan_prompt(scene, script_fallback=excerpt or script_text)
+            scenes.append(scene.model_copy(update={"wan_video_prompt": grounded_prompt}))
         return scenes
