@@ -4,6 +4,7 @@ import gc
 import importlib.util
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -255,6 +256,19 @@ def _resolve_wan_speed_flags() -> tuple[bool, bool]:
     persist_env = os.environ.get("S2V_WAN_PERSISTENT_WORKER", "true").strip().lower()
     use_persistent = persist_env not in ("false", "0", "no", "off")
     return force_fp16, use_persistent
+
+
+def _resolve_whisper_language(raw_lang: str, script_text: str) -> str:
+    """Resolve Whisper language code with Devanagari Hindi auto-detection and env override."""
+    env_lang = os.environ.get("S2V_WHISPER_LANG", "").strip().lower()
+    if env_lang:
+        return env_lang
+    cleaned = (raw_lang or "").strip().lower()
+    if cleaned and cleaned != "auto":
+        return cleaned
+    if script_text and re.search(r"[\u0900-\u097f]", script_text):
+        return "hi"
+    return "auto"
 
 
 def _resolve_wan_render_config() -> tuple[int, int, str, bool]:
@@ -796,6 +810,8 @@ class CloudGpuWorker:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         completed_indices: set[int] = set()
         last_log_at = [0.0]
@@ -952,6 +968,8 @@ class CloudGpuWorker:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         stderr_tail: List[str] = []
         last_log_at = [0.0]
@@ -1364,10 +1382,14 @@ class CloudGpuWorker:
                 )
                 self._ensure_not_interrupted(ack)
 
+                whisper_lang = _resolve_whisper_language(
+                    str(claim_payload.get("language") or "auto"),
+                    script_text,
+                )
                 segments = audio_processor.transcribe_with_whisper_cpp(
                     wav_path,
                     job_dir / "whisper_output",
-                    language=str(claim_payload.get("language") or "auto"),
+                    language=whisper_lang,
                 )
                 set_stage(2, StageExecutionStatus.COMPLETED, 100, f"Transcribed {len(segments)} timestamped segments.")
                 ack = self._push_checkpoint(
