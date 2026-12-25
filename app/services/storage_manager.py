@@ -224,6 +224,24 @@ class StorageManager:
             conn.commit()
         return [json.loads(r["payload_json"]) for r in rows]
 
+    def touch_worker_heartbeat(self, worker_id: str, now_epoch_ms: int) -> bool:
+        """Refresh heartbeat timestamp for an already-registered worker without changing capabilities."""
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM workers WHERE worker_id = ?",
+                (worker_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            payload = json.loads(row["payload_json"])
+            payload["last_heartbeat_epoch_ms"] = now_epoch_ms
+            conn.execute(
+                "UPDATE workers SET last_heartbeat_epoch_ms = ?, payload_json = ? WHERE worker_id = ?",
+                (now_epoch_ms, json.dumps(payload, ensure_ascii=False), worker_id),
+            )
+            conn.commit()
+            return True
+
     @staticmethod
     def detect_host_platform() -> str:
         if os.environ.get("SPACE_ID"):

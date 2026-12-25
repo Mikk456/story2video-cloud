@@ -435,6 +435,7 @@ class JobManager:
         if state["status"] in (JobLifecycleStatus.PAUSED.value, JobLifecycleStatus.CANCELLED.value):
             return self.get_status(job_id)
 
+        self.worker_registry.touch_worker_heartbeat(checkpoint.worker_id)
         state["assigned_worker_id"] = checkpoint.worker_id
         state["status"] = checkpoint.status.value
         state["current_stage_index"] = checkpoint.current_stage_index

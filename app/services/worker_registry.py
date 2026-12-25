@@ -66,6 +66,9 @@ class WorkerRegistry:
         )
         return dto
 
+    def touch_worker_heartbeat(self, worker_id: str) -> bool:
+        return self.storage.touch_worker_heartbeat(worker_id, self._now_ms())
+
     def get_active_workers(self) -> List[WorkerCapabilitiesDto]:
         cutoff_ms = self._now_ms() - (self.cfg.worker_heartbeat_ttl_sec * 1000)
         rows = self.storage.load_and_prune_workers(cutoff_ms)

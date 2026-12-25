@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -42,7 +44,15 @@ class AudioProcessor:
             str(audio_path),
         ]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                check=False,
+            )
         except FileNotFoundError as exc:
             raise AudioProcessingError("FFprobe binary not found. Install FFmpeg to inspect audio.") from exc
         except subprocess.TimeoutExpired as exc:
@@ -78,7 +88,15 @@ class AudioProcessor:
             str(output_wav_path),
         ]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600, check=False)
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=600,
+                check=False,
+            )
         except FileNotFoundError as exc:
             raise AudioProcessingError("FFmpeg binary not found. Install FFmpeg first.") from exc
         except subprocess.TimeoutExpired as exc:
@@ -108,7 +126,11 @@ class AudioProcessor:
                 "Whisper GGML model file is missing. Configure S2V_WHISPER_MODEL_PATH (e.g., ggml-small-q5_1.bin)."
             )
 
-        # -l auto enables Hindi, English, and mixed Hinglish detection as supported by the Whisper model.
+        effective_lang = (language or "auto").strip().lower()
+        threads = max(int(self.cfg.cpu_threads or 2), min(4, os.cpu_count() or 2))
+        output_prefix.parent.mkdir(parents=True, exist_ok=True)
+
+        # Output BOTH -oj (JSON) and -osrt (SRT fallback for Hindi/Devanagari UTF-8 safety).
         cmd = [
             str(whisper_bin),
             "-m",
@@ -116,36 +138,67 @@ class AudioProcessor:
             "-f",
             str(wav_path),
             "-t",
-            str(self.cfg.cpu_threads),
+            str(threads),
             "-l",
-            language,
+            effective_lang,
             "-oj",
+            "-osrt",
             "-of",
             str(output_prefix),
         ]
+        print(f"[Whisper] Running lang={effective_lang} threads={threads} wav={wav_path.name}", flush=True)
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600, check=False)
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=3600,
+                check=False,
+            )
         except subprocess.TimeoutExpired as exc:
             raise AudioProcessingError("Whisper.cpp transcription timed out.") from exc
         except OSError as exc:
             raise AudioProcessingError(f"Failed to launch Whisper.cpp: {exc}") from exc
 
         if proc.returncode != 0:
-            raise AudioProcessingError(
-                f"Whisper.cpp failed (exit {proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}"
-            )
+            detail = (proc.stderr or proc.stdout or "").strip()[-600:]
+            print(f"[Whisper] Failed (exit {proc.returncode}): {detail}", flush=True)
+            raise AudioProcessingError(f"Whisper.cpp failed (exit {proc.returncode}): {detail}")
 
         json_path = Path(f"{output_prefix}.json")
-        if not json_path.is_file():
+        srt_path = Path(f"{output_prefix}.srt")
+
+        segments: List[TranscriptionSegmentDto] = []
+        json_err: Optional[Exception] = None
+        if json_path.is_file() and json_path.stat().st_size > 0:
+            try:
+                segments = self.parse_whisper_json(json_path)
+            except Exception as exc:
+                json_err = exc
+                print(f"[Whisper] JSON parse warning (will try SRT fallback): {exc}", flush=True)
+
+        if not segments and srt_path.is_file() and srt_path.stat().st_size > 0:
+            segments = self.parse_whisper_srt(srt_path, default_language=effective_lang if effective_lang != "auto" else None)
+            if segments:
+                print(f"[Whisper] Recovered {len(segments)} segments from SRT fallback.", flush=True)
+
+        if not segments and json_err is not None:
+            raise AudioProcessingError(f"Invalid Whisper JSON output: {json_err}")
+        if not json_path.is_file() and not srt_path.is_file():
             raise AudioProcessingError(
-                "Whisper.cpp completed without producing expected JSON timestamp output."
+                "Whisper.cpp completed without producing expected JSON/SRT timestamp output."
             )
-        return self.parse_whisper_json(json_path)
+
+        print(f"[Whisper] Transcribed {len(segments)} segments (lang={effective_lang}).", flush=True)
+        return segments
 
     @staticmethod
     def parse_whisper_json(json_path: Path) -> List[TranscriptionSegmentDto]:
         try:
-            payload = json.loads(json_path.read_text(encoding="utf-8"))
+            raw_text = json_path.read_text(encoding="utf-8", errors="replace")
+            payload = json.loads(raw_text, strict=False)
         except Exception as exc:
             raise AudioProcessingError(f"Invalid Whisper JSON output: {exc}") from exc
 
@@ -153,7 +206,7 @@ class AudioProcessor:
         detected_lang = payload.get("result", {}).get("language")
         segments: List[TranscriptionSegmentDto] = []
 
-        for idx, item in enumerate(raw_segments):
+        for item in raw_segments:
             offsets = item.get("offsets", {})
             start_ms = int(offsets.get("from", 0))
             end_ms = int(offsets.get("to", start_ms))
@@ -172,3 +225,45 @@ class AudioProcessor:
                 )
             )
         return segments
+
+    @staticmethod
+    def _parse_srt_time_ms(stamp: str) -> int:
+        match = re.match(r"(\d{2}):(\d{2}):(\d{2})[,.](\d{3})", stamp.strip())
+        if not match:
+            return 0
+        h, m, s, ms = (int(g) for g in match.groups())
+        return ((h * 3600 + m * 60 + s) * 1000) + ms
+
+    @classmethod
+    def parse_whisper_srt(
+        cls,
+        srt_path: Path,
+        default_language: Optional[str] = None,
+    ) -> List[TranscriptionSegmentDto]:
+        raw_text = srt_path.read_text(encoding="utf-8", errors="replace")
+        blocks = re.split(r"\r?\n\r?\n+", raw_text.strip())
+        segments: List[TranscriptionSegmentDto] = []
+        for block in blocks:
+            lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+            if len(lines) < 2:
+                continue
+            time_line_idx = next((i for i, ln in enumerate(lines) if "-->" in ln), -1)
+            if time_line_idx == -1 or time_line_idx + 1 >= len(lines):
+                continue
+            start_str, end_str = lines[time_line_idx].split("-->", 1)
+            start_ms = cls._parse_srt_time_ms(start_str)
+            end_ms = max(start_ms, cls._parse_srt_time_ms(end_str))
+            text = " ".join(lines[time_line_idx + 1 :]).strip()
+            if not text:
+                continue
+            segments.append(
+                TranscriptionSegmentDto(
+                    segment_index=len(segments),
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    text=text,
+                    language=default_language,
+                )
+            )
+        return segments
+
